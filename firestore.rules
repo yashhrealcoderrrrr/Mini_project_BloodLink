@@ -1,0 +1,115 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function requestDoc(reqId) {
+      return get(/databases/$(database)/documents/requests/$(reqId));
+    }
+
+    function isRequester(reqId) {
+      return signedIn() && requestDoc(reqId).data.requesterId == request.auth.uid;
+    }
+
+    function myResponsePath(reqId) {
+      return /databases/$(database)/documents/responses/$(reqId + '_' + request.auth.uid);
+    }
+
+    function hasAccepted(reqId) {
+      return signedIn()
+        && exists(myResponsePath(reqId))
+        && get(myResponsePath(reqId)).data.status in ['accepted', 'completed'];
+    }
+
+    // Real users: own doc, never flagged as a sim donor.
+    function ownerWritesOwnDoc(uid) {
+      return isOwner(uid) && request.resource.data.get('sim', false) == false;
+    }
+
+    // Sample donors created by the signed-in user.
+    function creatingOwnSim(uid) {
+      return signedIn()
+        && uid.matches('sim_.*')
+        && request.resource.data.sim == true
+        && request.resource.data.createdBy == request.auth.uid;
+    }
+
+    function updatingOwnSim(uid) {
+      return creatingOwnSim(uid) && resource.data.createdBy == request.auth.uid;
+    }
+
+    // Anyone signed in may record a donation on a sim donor.
+    function simDonationOnly() {
+      return signedIn()
+        && resource.data.get('sim', false) == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastDonation', 'donations']);
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if ownerWritesOwnDoc(uid) || creatingOwnSim(uid);
+      allow update: if ownerWritesOwnDoc(uid) || updatingOwnSim(uid) || simDonationOnly();
+      allow delete: if signedIn()
+        && resource.data.get('sim', false) == true
+        && resource.data.get('createdBy', '') == request.auth.uid;
+
+      match /private/{doc} {
+        allow read, write: if isOwner(uid);
+      }
+    }
+
+    match /requests/{reqId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.requesterId == request.auth.uid;
+      allow update: if signedIn()
+        && resource.data.requesterId == request.auth.uid
+        && request.resource.data.requesterId == request.auth.uid;
+      allow delete: if signedIn() && resource.data.requesterId == request.auth.uid;
+
+      match /private/{doc} {
+        allow read: if signedIn() && (isRequester(reqId) || hasAccepted(reqId));
+        allow write: if isRequester(reqId);
+      }
+
+      match /contacts/{donorId} {
+        allow read: if signedIn() && (donorId == request.auth.uid || isRequester(reqId));
+        allow create, update: if signedIn()
+          && (donorId == request.auth.uid
+              || (donorId.matches('sim_.*') && isRequester(reqId)));
+        allow delete: if isRequester(reqId);
+      }
+    }
+
+    function donorMayUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.donorId == request.auth.uid
+        && changed.hasOnly(['status', 'seenAt', 'respondedAt', 'donorAck'])
+        && (!changed.hasAny(['status'])
+            || (resource.data.status in ['notified', 'seen']
+                && request.resource.data.status in ['seen', 'accepted', 'declined']));
+    }
+
+    match /responses/{rid} {
+      allow read: if signedIn()
+        && (resource.data.requesterId == request.auth.uid
+            || resource.data.donorId == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.requesterId == request.auth.uid
+        && rid == request.resource.data.requestId + '_' + request.resource.data.donorId
+        && requestDoc(request.resource.data.requestId).data.requesterId == request.auth.uid;
+      allow update: if signedIn()
+        && ((resource.data.requesterId == request.auth.uid
+             && request.resource.data.requesterId == resource.data.requesterId
+             && request.resource.data.donorId == resource.data.donorId)
+            || donorMayUpdate());
+      allow delete: if false;
+    }
+  }
+}
